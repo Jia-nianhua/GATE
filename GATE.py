@@ -119,13 +119,12 @@ class EarlyStopping:
 def run_cross_validation(data, label, cv, learning_rate, batch_size, hidden_dim,
                          output_dim, kernel_size, patience, DEVICE,
                          hidden_dropout_prob, gate_dropout_prob, repeat, result_txt,
-                         lambda_l1=0.0005, num_channels=8, norm_type='instance', input_size=None):
+                         lambda_l1=0.0005, num_channels=8, norm_type='instance', input_size=None, top_k_folds=None):
     all_results = []
-    all_repeats_gate_weights = []
+    all_fold_weights_with_scores = []  # Store (weight, score) pairs for each fold
     for repeat_idx in range(repeat):
         print(f'==== Repeat {repeat_idx + 1} ====')
         fold_results = []
-        current_repeat_fold_weights = []
         cv_iterator = KFold(n_splits=5, shuffle=True, random_state=42 + repeat_idx)
         for fold, (train_idx, test_idx) in enumerate(cv_iterator.split(data)):
             x_train, x_test = data[train_idx], data[test_idx]
@@ -222,15 +221,12 @@ def run_cross_validation(data, label, cv, learning_rate, batch_size, hidden_dim,
                     effective_weights = avg_gate_values.unsqueeze(1) * static_weights
                     avg_weights_for_fold = torch.mean(torch.abs(effective_weights), dim=0).numpy()
 
-                    current_repeat_fold_weights.append(avg_weights_for_fold)
+                    # Store weight and score for this fold
+                    all_fold_weights_with_scores.append((avg_weights_for_fold, best_corr_coef))
 
             fold_results.append(best_corr_coef)
             print(f'Repeat {repeat_idx + 1} Fold {fold + 1}: PCC={best_corr_coef:.4f}')
         all_results.extend(fold_results)
-
-        if current_repeat_fold_weights:
-            avg_weights_for_repeat = np.mean(current_repeat_fold_weights, axis=0)
-            all_repeats_gate_weights.append(avg_weights_for_repeat)
 
     with open(result_txt, 'w', encoding='utf-8') as f:
         f.write('repeat\tfold\tPCC\n')
@@ -243,8 +239,25 @@ def run_cross_validation(data, label, cv, learning_rate, batch_size, hidden_dim,
         f.write(f'{arr.mean():.6f}\n')
     print('Results written to', result_txt)
 
-    if all_repeats_gate_weights:
-        final_feature_importance = np.mean(all_repeats_gate_weights, axis=0)
+    # Calculate final feature importance based on top_k_folds
+    if all_fold_weights_with_scores:
+        # Sort folds by performance (PCC) in descending order
+        sorted_folds = sorted(all_fold_weights_with_scores, key=lambda x: x[1], reverse=True)
+        
+        if top_k_folds is not None and top_k_folds > 0:
+            # Use only top K folds
+            k = min(top_k_folds, len(sorted_folds))
+            selected_folds = sorted_folds[:k]
+            print(f"\n==== Using top {k} folds for feature importance ====")
+            print(f"Selected folds PCC range: {selected_folds[-1][1]:.4f} to {selected_folds[0][1]:.4f}")
+        else:
+            # Use all folds
+            selected_folds = sorted_folds
+            print(f"\n==== Using all {len(sorted_folds)} folds for feature importance ====")
+        
+        # Extract weights from selected folds
+        selected_weights = [fold[0] for fold in selected_folds]
+        final_feature_importance = np.mean(selected_weights, axis=0)
     else:
         final_feature_importance = None
 
@@ -280,6 +293,7 @@ if __name__ == "__main__":
     parser.add_argument('--lambda_l1', type=float, default=0.0005, help='L1 regularization strength for gate weights')
     parser.add_argument('--repeat', type=int, default=5, help='Number of times to repeat the cross-validation')
     parser.add_argument('--result_txt', type=str, default='results.txt', help='Path to save training results')
+    parser.add_argument('--top_k_folds', type=int, default=None, help='Number of top-performing folds to use for feature importance calculation (default: use all folds)')
 
     args = parser.parse_args()
 
@@ -332,7 +346,8 @@ if __name__ == "__main__":
             lambda_l1=args.lambda_l1,
             num_channels=args.num_channels,
             norm_type=args.norm_type,
-            input_size=input_size
+            input_size=input_size,
+            top_k_folds=args.top_k_folds
         )
 
         if feature_importances is not None:
@@ -404,6 +419,8 @@ if __name__ == "__main__":
     elif args.mode == 'predict':
         predict_df = pd.read_csv(args.data_path, index_col=0)
         sample_names = predict_df.index.tolist()
+        zero_ratio = (predict_df == 0).sum(axis=0) / predict_df.shape[0]
+        predict_df = predict_df.loc[:, zero_ratio < 0.8]
         input_size = predict_df.shape[1]
         scaler = StandardScaler()
         scaled_data = scaler.fit_transform(predict_df.values)
