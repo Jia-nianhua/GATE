@@ -2,10 +2,34 @@ import torch
 import torch.nn as nn
 import numpy as np
 import argparse
+import json
+from pathlib import Path
+from sklearn.model_selection import ParameterGrid
 from torch.utils.data import DataLoader, TensorDataset
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import KFold
 import pandas as pd
+
+
+def prepare_training_features(df, max_zero_ratio=0.8):
+    zero_ratio = (df == 0).sum(axis=0) / df.shape[0]
+    filtered = df.loc[:, zero_ratio < max_zero_ratio]
+    return filtered, filtered.columns.tolist()
+
+
+def prepare_prediction_features(df, gene_names):
+    return df.reindex(columns=list(gene_names), fill_value=0)
+
+
+def load_torch_checkpoint(path, device):
+    try:
+        return torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=device)
+
+
+def copy_state_dict(model):
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 class GATE(nn.Module):
 
@@ -116,152 +140,179 @@ class EarlyStopping:
             self.counter = 0
 
 
+def pearson_score(predictions, targets):
+    predictions = np.asarray(predictions).reshape(-1)
+    targets = np.asarray(targets).reshape(-1)
+    if np.std(targets) == 0 or np.std(predictions) == 0:
+        return 0.0
+    return float(np.corrcoef(predictions, targets)[0, 1])
+
+
+def fit_preprocessing(data):
+    # Learn both the gene filter and scaler exclusively from training samples.
+    mask = np.mean(data == 0, axis=0) < 0.8
+    if mask.sum() < 2:
+        raise ValueError('At least two genes must survive training-fold filtering.')
+    scaler = StandardScaler().fit(data[:, mask])
+    return mask, scaler
+
+
+def make_loader(data, label, batch_size, device, shuffle=False):
+    return DataLoader(TensorDataset(
+        torch.as_tensor(data, dtype=torch.float32, device=device),
+        torch.as_tensor(label, dtype=torch.float32, device=device).reshape(-1, 1),
+    ), batch_size=batch_size, shuffle=shuffle)
+
+
+def make_model(input_size, params, device, seed):
+    torch.manual_seed(seed)
+    return GATE(input_size=input_size, output_dim=1, **{
+        key: params[key] for key in (
+            'hidden_size', 'kernel_size', 'hidden_dropout_prob',
+            'gate_dropout_prob', 'num_channels', 'norm_type')
+    }).to(device)
+
+
+def train_epoch(model, loader, optimizer, lambda_l1):
+    model.train()
+    losses = []
+    for x_batch, y_batch in loader:
+        optimizer.zero_grad()
+        predictions, gates = model(x_batch, return_gate_weights=True)
+        loss = nn.functional.mse_loss(predictions, y_batch) + lambda_l1 * gates.abs().sum()
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+    return float(np.mean(losses))
+
+
+def evaluate(model, loader):
+    model.eval()
+    predictions, targets = [], []
+    with torch.no_grad():
+        for x_batch, y_batch in loader:
+            predictions.extend(model(x_batch).cpu().numpy().reshape(-1))
+            targets.extend(y_batch.cpu().numpy().reshape(-1))
+    return pearson_score(predictions, targets)
+
+
+def select_parameters(data, label, candidates, max_epochs, patience, device, seed):
+    """Select configuration and epoch by mean PCC on three inner validation folds.
+
+    All candidates use identical splits and initialization seeds. Early stopping
+    monitors the mean validation curve; the outer test fold is never passed here.
+    Learning rates stay fixed so refits reproduce the selected training schedule.
+    """
+    splits = list(KFold(n_splits=3, shuffle=True, random_state=seed).split(data))
+    best = None
+    for params in candidates:
+        states = []
+        for fold, (train_idx, val_idx) in enumerate(splits):
+            mask, scaler = fit_preprocessing(data[train_idx])
+            train_loader = make_loader(scaler.transform(data[train_idx][:, mask]),
+                                       label[train_idx], params['batch_size'], device, True)
+            val_loader = make_loader(scaler.transform(data[val_idx][:, mask]),
+                                     label[val_idx], params['batch_size'], device)
+            model = make_model(int(mask.sum()), params, device, seed + fold)
+            optimizer = torch.optim.Adam(model.parameters(), lr=params['lr'])
+            states.append((model, optimizer, train_loader, val_loader))
+        stopper = EarlyStopping(patience=patience)
+        candidate_score, candidate_epoch = -float('inf'), 1
+        for epoch in range(1, max_epochs + 1):
+            scores = []
+            for model, optimizer, train_loader, val_loader in states:
+                train_epoch(model, train_loader, optimizer, params['lambda_l1'])
+                scores.append(evaluate(model, val_loader))
+            mean_score = float(np.mean(scores))
+            if mean_score > candidate_score:
+                candidate_score, candidate_epoch = mean_score, epoch
+            stopper(mean_score)
+            if stopper.early_stop:
+                break
+        print(f'Inner CV: PCC={candidate_score:.4f}, epochs={candidate_epoch}, params={params}')
+        if best is None or candidate_score > best['inner_PCC']:
+            best = dict(params=dict(params), epochs=candidate_epoch, inner_PCC=candidate_score)
+        del states
+    return best
+
+
+def refit_model(data, label, selection, device, seed):
+    mask, scaler = fit_preprocessing(data)
+    params = selection['params']
+    loader = make_loader(scaler.transform(data[:, mask]), label,
+                         params['batch_size'], device, True)
+    model = make_model(int(mask.sum()), params, device, seed)
+    optimizer = torch.optim.Adam(model.parameters(), lr=params['lr'])
+    for _ in range(selection['epochs']):
+        loss = train_epoch(model, loader, optimizer, params['lambda_l1'])
+    return model, mask, scaler, loss
+
+
 def run_cross_validation(data, label, cv, learning_rate, batch_size, hidden_dim,
                          output_dim, kernel_size, patience, DEVICE,
                          hidden_dropout_prob, gate_dropout_prob, repeat, result_txt,
-                         lambda_l1=0.0005, num_channels=8, norm_type='instance', input_size=None, top_k_folds=None):
-    all_results = []
-    all_fold_weights_with_scores = []  # Store (weight, score) pairs for each fold
+                         lambda_l1=0.0005, num_channels=8, norm_type='instance',
+                         input_size=None, top_k_folds=None, max_epochs=500,
+                         param_grid=None):
+    """Repeated 5 x 3 nested CV; importances use held-out outer samples only."""
+    if output_dim != 1:
+        raise ValueError('Nested CV currently supports a single regression target.')
+    if repeat < 1 or max_epochs < 1 or patience < 1:
+        raise ValueError('repeat, max_epochs and patience must be positive.')
+    if cv is not None and cv.get_n_splits() != 5:
+        raise ValueError('Outer cross-validation must have exactly five folds.')
+    base_params = dict(lr=learning_rate, batch_size=batch_size, hidden_size=hidden_dim,
+                       kernel_size=kernel_size, hidden_dropout_prob=hidden_dropout_prob,
+                       gate_dropout_prob=gate_dropout_prob, lambda_l1=lambda_l1,
+                       num_channels=num_channels, norm_type=norm_type)
+    if param_grid is None:
+        param_grid = {'lr': [learning_rate / 3, learning_rate, learning_rate * 3]}
+    unknown = set(param_grid) - set(base_params)
+    if unknown:
+        raise ValueError(f'Unknown hyperparameters: {sorted(unknown)}')
+    candidates = [dict(base_params, **values) for values in ParameterGrid(param_grid)]
+    if len(candidates) < 2:
+        raise ValueError('Provide at least two hyperparameter configurations for selection.')
+    records, importances = [], []
     for repeat_idx in range(repeat):
-        print(f'==== Repeat {repeat_idx + 1} ====')
-        fold_results = []
-        cv_iterator = KFold(n_splits=5, shuffle=True, random_state=42 + repeat_idx)
-        for fold, (train_idx, test_idx) in enumerate(cv_iterator.split(data)):
-            x_train, x_test = data[train_idx], data[test_idx]
-            y_train, y_test = label[train_idx], label[test_idx]
-
-            model = GATE(
-                input_size=input_size,
-                hidden_size=hidden_dim,
-                output_dim=output_dim,
-                kernel_size=kernel_size,
-                hidden_dropout_prob=hidden_dropout_prob,
-                gate_dropout_prob=gate_dropout_prob,
-                num_channels=num_channels,
-                norm_type=norm_type,
-            ).to(DEVICE)
-
-            optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-            loss_function = torch.nn.MSELoss()
-            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.1, patience=20)
-
-            scaler = StandardScaler()
-            x_train = scaler.fit_transform(x_train)
-            x_test = scaler.transform(x_test)
-
-            x_train_tensor = torch.from_numpy(x_train).float().to(DEVICE)
-            y_train_tensor = torch.from_numpy(y_train).float().to(DEVICE)
-            x_test_tensor = torch.from_numpy(x_test).float().to(DEVICE)
-            y_test_tensor = torch.from_numpy(y_test).float().to(DEVICE)
-
-            train_data = TensorDataset(x_train_tensor, y_train_tensor)
-            test_data = TensorDataset(x_test_tensor, y_test_tensor)
-
-            early_stopping = EarlyStopping(patience=patience)
-            best_corr_coef = -float('inf')
-
-            train_loader = DataLoader(train_data, batch_size, shuffle=True)
-            test_loader = DataLoader(test_data, batch_size, shuffle=False)
-
-            for epoch in range(500):
-                model.train()
-                for x_batch, y_batch in train_loader:
-                    optimizer.zero_grad()
-
-                    y_pred, gate_weights = model(x_batch, return_gate_weights=True)
-
-                    mse_loss = loss_function(y_pred, y_batch.reshape(-1, 1))
-
-                    l1_penalty = torch.sum(torch.abs(gate_weights))
-
-                    total_loss = mse_loss + lambda_l1 * l1_penalty
-
-                    total_loss.backward()
-                    optimizer.step()
-
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-
-                model.eval()
-                y_test_preds, y_test_trues = [], []
-                with torch.no_grad():
-                    for x_batch, y_batch in test_loader:
-                        y_test_pred = model(x_batch)
-                        y_test_preds.extend(y_test_pred.cpu().numpy().reshape(-1).tolist())
-                        y_test_trues.extend(y_batch.cpu().numpy().reshape(-1).tolist())
-
-                if np.std(y_test_trues) == 0 or np.std(y_test_preds) == 0:
-                    corr_coef = 0
-                else:
-                    corr_coef = np.corrcoef(y_test_preds, y_test_trues)[0, 1]
-
-                scheduler.step(-corr_coef)
-
-                if corr_coef > best_corr_coef:
-                    best_corr_coef = corr_coef
-
-                early_stopping(corr_coef)
-                if early_stopping.early_stop:
-                    print(f"Early stopping at epoch {epoch + 1}")
-                    break
-
+        outer_cv = cv if cv is not None and repeat_idx == 0 else KFold(
+            n_splits=5, shuffle=True, random_state=42 + repeat_idx)
+        for fold, (train_idx, test_idx) in enumerate(outer_cv.split(data)):
+            seed = 1000 + repeat_idx * 100 + fold * 10
+            selection = select_parameters(data[train_idx], label[train_idx], candidates,
+                                          max_epochs, patience, DEVICE, seed)
+            model, mask, scaler, _ = refit_model(
+                data[train_idx], label[train_idx], selection, DEVICE, seed + 3)
+            test_loader = make_loader(scaler.transform(data[test_idx][:, mask]),
+                                      label[test_idx], selection['params']['batch_size'], DEVICE)
+            # Evaluate once, after refitting on the entire outer training fold.
+            score = evaluate(model, test_loader)
             model.eval()
             with torch.no_grad():
-                if hasattr(model, 'path_feature') and isinstance(model.path_feature, torch.nn.Linear):
-                    static_weights = model.path_feature.weight.data.cpu()
-
-                    all_gate_weights = []
-                    for x_batch, _ in test_loader:
-                        _, gate_values = model(x_batch, return_gate_weights=True)
-                        all_gate_weights.append(gate_values.cpu())
-
-                    all_gate_weights_tensor = torch.cat(all_gate_weights, dim=0)
-
-                    avg_gate_values = torch.mean(all_gate_weights_tensor, dim=0)
-                    effective_weights = avg_gate_values.unsqueeze(1) * static_weights
-                    avg_weights_for_fold = torch.mean(torch.abs(effective_weights), dim=0).numpy()
-
-                    # Store weight and score for this fold
-                    all_fold_weights_with_scores.append((avg_weights_for_fold, best_corr_coef))
-
-            fold_results.append(best_corr_coef)
-            print(f'Repeat {repeat_idx + 1} Fold {fold + 1}: PCC={best_corr_coef:.4f}')
-        all_results.extend(fold_results)
-
-    with open(result_txt, 'w', encoding='utf-8') as f:
-        f.write('repeat\tfold\tPCC\n')
-        for i, corr in enumerate(all_results):
-            repeat_idx = i // 5 + 1
-            fold_idx = i % 5 + 1
-            f.write(f'{repeat_idx}\t{fold_idx}\t{corr:.6f}\n')
-        arr = np.array(all_results)
-        f.write('\nmean_PCC\n')
-        f.write(f'{arr.mean():.6f}\n')
-    print('Results written to', result_txt)
-
-    # Calculate final feature importance based on top_k_folds
-    if all_fold_weights_with_scores:
-        # Sort folds by performance (PCC) in descending order
-        sorted_folds = sorted(all_fold_weights_with_scores, key=lambda x: x[1], reverse=True)
-        
-        if top_k_folds is not None and top_k_folds > 0:
-            # Use only top K folds
-            k = min(top_k_folds, len(sorted_folds))
-            selected_folds = sorted_folds[:k]
-            print(f"\n==== Using top {k} folds for feature importance ====")
-            print(f"Selected folds PCC range: {selected_folds[-1][1]:.4f} to {selected_folds[0][1]:.4f}")
-        else:
-            # Use all folds
-            selected_folds = sorted_folds
-            print(f"\n==== Using all {len(sorted_folds)} folds for feature importance ====")
-        
-        # Extract weights from selected folds
-        selected_weights = [fold[0] for fold in selected_folds]
-        final_feature_importance = np.mean(selected_weights, axis=0)
-    else:
-        final_feature_importance = None
-
-    return final_feature_importance
+                gates = torch.cat([model(x, return_gate_weights=True)[1].cpu()
+                                   for x, _ in test_loader])
+                effective = gates.mean(dim=0).unsqueeze(1) * model.path_feature.weight.cpu()
+                weights = np.zeros(data.shape[1])
+                weights[mask] = effective.abs().mean(dim=0).numpy()
+            # Filtered-out genes contribute zero; all folds share original gene order.
+            importances.append(weights)
+            records.append(dict(repeat=repeat_idx + 1, fold=fold + 1, PCC=score,
+                                epochs=selection['epochs'], inner_PCC=selection['inner_PCC'],
+                                params=json.dumps(selection['params'], sort_keys=True)))
+            print(f'Repeat {repeat_idx + 1} Fold {fold + 1}: outer PCC={score:.4f}')
+    with open(result_txt, 'w', encoding='utf-8') as handle:
+        pd.DataFrame(records).to_csv(handle, sep='\t', index=False)
+        scores = np.array([record['PCC'] for record in records])
+        handle.write(f'\nmean_PCC\n{scores.mean():.6f}\n')
+    if top_k_folds is not None:
+        print('top_k_folds is ignored: every outer fold contributes equally to importance; '
+              'outer test PCC is never used to select folds.')
+    # Save individual scores for auditing; rank only AFTER averaging raw scores.
+    fold_scores = pd.DataFrame(np.stack(importances).T,
+                              columns=[f"repeat_{r['repeat']}_fold_{r['fold']}" for r in records])
+    fold_scores.to_csv(str(Path(result_txt).with_suffix('')) + '_fold_importance_scores.csv',
+                       index_label='gene_index')
+    return np.mean(importances, axis=0), candidates
 
 
 def predict(model, data, device):
@@ -283,7 +334,7 @@ if __name__ == "__main__":
 
     # Training parameters
     parser.add_argument('--mode', type=str, default='train', choices=['train', 'predict'], help='Mode of operation: train or predict')
-    parser.add_argument('--epochs', type=int, default=500, help='Number of training epochs')
+    parser.add_argument('--epochs', type=int, default=500, help='Maximum inner-CV epochs; refit epochs are selected by inner CV')
     parser.add_argument('--lr', type=float, default=0.001, help='Learning rate')
     parser.add_argument('--batch_size', type=int, default=32, help='Batch size for training')
     parser.add_argument('--model_path', type=str, default='GATE_model.pth', help='Path to save/load model')
@@ -293,7 +344,10 @@ if __name__ == "__main__":
     parser.add_argument('--lambda_l1', type=float, default=0.0005, help='L1 regularization strength for gate weights')
     parser.add_argument('--repeat', type=int, default=5, help='Number of times to repeat the cross-validation')
     parser.add_argument('--result_txt', type=str, default='results.txt', help='Path to save training results')
-    parser.add_argument('--top_k_folds', type=int, default=None, help='Number of top-performing folds to use for feature importance calculation (default: use all folds)')
+    parser.add_argument('--top_k_folds', type=int, default=None, help='Deprecated and ignored; importance averages all outer folds')
+
+    parser.add_argument('--param_grid', type=str, default=None,
+                        help='JSON file mapping hyperparameter names to lists; default searches lr/3, lr, lr*3')
 
     args = parser.parse_args()
 
@@ -308,8 +362,8 @@ if __name__ == "__main__":
         transcriptome = transcriptome.loc[common_index]
         pheno = pheno.loc[common_index]
 
-        zero_ratio = (transcriptome == 0).sum(axis=0) / transcriptome.shape[0]
-        transcriptome = transcriptome.loc[:, zero_ratio < 0.8]
+        # Keep raw columns: each CV training split learns its own feature filter.
+        gene_names = transcriptome.columns.tolist()
         data = transcriptome.values
         
         try:
@@ -324,11 +378,14 @@ if __name__ == "__main__":
                 sys.exit(1)
 
         input_size = data.shape[1] 
-        gene_names = transcriptome.columns
-
         cv_splitter = KFold(n_splits=5, shuffle=True, random_state=42)
 
-        feature_importances = run_cross_validation(
+        param_grid = None
+        if args.param_grid:
+            with open(args.param_grid, encoding='utf-8') as handle:
+                param_grid = json.load(handle)
+
+        feature_importances, candidates = run_cross_validation(
             data=data,
             label=label,
             cv=cv_splitter,
@@ -347,7 +404,9 @@ if __name__ == "__main__":
             num_channels=args.num_channels,
             norm_type=args.norm_type,
             input_size=input_size,
-            top_k_folds=args.top_k_folds
+            top_k_folds=args.top_k_folds,
+            max_epochs=args.epochs,
+            param_grid=param_grid
         )
 
         if feature_importances is not None:
@@ -356,92 +415,73 @@ if __name__ == "__main__":
                 'importance': feature_importances.flatten()
             })
             importance_df = importance_df.sort_values(by='importance', ascending=False)
-            importance_filename = args.result_txt.replace('.txt', '_gene_importance_scores.csv')
+            importance_filename = str(Path(args.result_txt).with_suffix('')) + '_gene_importance_scores.csv'
             importance_df.to_csv(importance_filename, index=False, encoding='utf-8')
             print(f"Gene importance scores saved to {importance_filename}")
 
         print("Training process completed successfully.")
 
-        # Train a final model on all available data
-        print("\n==== Training final model on all data ====")
-        final_model = GATE(
-            input_size=input_size,
-            hidden_size=args.hidden_size,
-            output_dim=1,
-            kernel_size=args.kernel_size,
-            hidden_dropout_prob=args.hidden_dropout_prob,
-            gate_dropout_prob=args.gate_dropout_prob,
-            num_channels=args.num_channels,
-            norm_type=args.norm_type,
-        ).to(device)
-
-        # Scale the full data
-        scaler_final = StandardScaler()
-        data_scaled_final = scaler_final.fit_transform(data)
-        x_full_tensor = torch.from_numpy(data_scaled_final).float().to(device)
-        y_full_tensor = torch.from_numpy(label).float().to(device)
-        
-        full_dataset = TensorDataset(x_full_tensor, y_full_tensor)
-        full_data_loader = DataLoader(full_dataset, args.batch_size, shuffle=True)
-
-        final_optimizer = torch.optim.Adam(final_model.parameters(), lr=args.lr)
-        final_loss_function = torch.nn.MSELoss()
-
-        best_loss = float('inf')
-        best_model_state = None
-
-        for epoch_final in range(args.epochs):
-            final_model.train()
-            epoch_losses = []
-            for x_batch_full, y_batch_full in full_data_loader:
-                final_optimizer.zero_grad()
-                y_pred_full, gate_weights_full = final_model(x_batch_full, return_gate_weights=True)
-                mse_loss_full = final_loss_function(y_pred_full, y_batch_full.reshape(-1, 1))
-                l1_penalty_full = torch.sum(torch.abs(gate_weights_full))
-                total_loss_full = mse_loss_full + args.lambda_l1 * l1_penalty_full
-                total_loss_full.backward()
-                final_optimizer.step()
-                epoch_losses.append(total_loss_full.item())
-
-            avg_epoch_loss = np.mean(epoch_losses)
-
-            if avg_epoch_loss < best_loss:
-                best_loss = avg_epoch_loss
-                best_model_state = final_model.state_dict().copy()
-
-            if (epoch_final + 1) % 50 == 0 or epoch_final == args.epochs - 1:
-                print(f"Final Model Epoch {epoch_final + 1}/{args.epochs}, Loss: {avg_epoch_loss:.4f}, Best Loss: {best_loss:.4f}")
-
-        if args.model_path and best_model_state is not None:
-            torch.save(best_model_state, args.model_path)
-            print(f"Final model (best loss: {best_loss:.4f}) saved to {args.model_path}")
+        # Independent inner CV chooses the deployable model's configuration/epochs.
+        # This model does not contribute to the CV importance CSV or outer PCCs.
+        print("\n==== Selecting and training final model on all data ====")
+        final_selection = select_parameters(data, label, candidates, args.epochs, 30,
+                                            device, seed=100000)
+        final_model, final_mask, scaler_final, final_loss = refit_model(
+            data, label, final_selection, device, seed=100003)
+        final_params = final_selection['params']
+        if args.model_path:
+            checkpoint = {
+                'model_state_dict': copy_state_dict(final_model),
+                'scaler': scaler_final,
+                'gene_names': np.asarray(gene_names)[final_mask].tolist(),
+                'input_size': int(final_mask.sum()),
+                'model_params': {key: final_params[key] for key in (
+                    'hidden_size', 'kernel_size', 'hidden_dropout_prob',
+                    'gate_dropout_prob', 'num_channels', 'norm_type')},
+                'selection': final_selection,
+                'training_loss': final_loss,
+            }
+            torch.save(checkpoint, args.model_path)
+            print(f"Final model saved to {args.model_path}; epochs={final_selection['epochs']}")
 
     elif args.mode == 'predict':
         predict_df = pd.read_csv(args.data_path, index_col=0)
         sample_names = predict_df.index.tolist()
-        zero_ratio = (predict_df == 0).sum(axis=0) / predict_df.shape[0]
-        predict_df = predict_df.loc[:, zero_ratio < 0.8]
-        input_size = predict_df.shape[1]
-        scaler = StandardScaler()
-        scaled_data = scaler.fit_transform(predict_df.values)
-        data = torch.from_numpy(scaled_data).float()
 
         if not args.model_path:
             print("Error: '--model_path' is required for prediction mode.")
             import sys
             sys.exit(1)
 
+        checkpoint = load_torch_checkpoint(args.model_path, device)
+        if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+            gene_names = checkpoint['gene_names']
+            predict_df = prepare_prediction_features(predict_df, gene_names)
+            scaler = checkpoint['scaler']
+            scaled_data = scaler.transform(predict_df.values)
+            input_size = checkpoint.get('input_size', len(gene_names))
+            model_params = checkpoint.get('model_params', {})
+            state_dict = checkpoint['model_state_dict']
+        else:
+            predict_df, gene_names = prepare_training_features(predict_df)
+            scaler = StandardScaler()
+            scaled_data = scaler.fit_transform(predict_df.values)
+            input_size = predict_df.shape[1]
+            model_params = {}
+            state_dict = checkpoint
+
+        data = torch.from_numpy(scaled_data).float()
         model = GATE(
             input_size=input_size,
-            hidden_size=args.hidden_size,
+            hidden_size=model_params.get('hidden_size', args.hidden_size),
             output_dim=1,
-            kernel_size=args.kernel_size,
-            hidden_dropout_prob=args.hidden_dropout_prob,
-            gate_dropout_prob=args.gate_dropout_prob,
-            num_channels=args.num_channels,
-            norm_type=args.norm_type,
+            kernel_size=model_params.get('kernel_size', args.kernel_size),
+            hidden_dropout_prob=model_params.get('hidden_dropout_prob', args.hidden_dropout_prob),
+            gate_dropout_prob=model_params.get('gate_dropout_prob', args.gate_dropout_prob),
+            num_channels=model_params.get('num_channels', args.num_channels),
+            norm_type=model_params.get('norm_type', args.norm_type),
         ).to(device)
-        model.load_state_dict(torch.load(args.model_path))
+        model.load_state_dict(state_dict)
         print(f"Model loaded from {args.model_path}")
 
         predictions = predict(model, data, device)
