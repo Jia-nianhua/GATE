@@ -2,6 +2,8 @@
 
 This repository contains a PyTorch implementation of a GATE Model. It provides functionalities for training the model and making predictions using a command-line interface.
 
+![FIG1](https://raw.githubusercontent.com/Jia-nianhua/GATE/main/FIG1.jpg)
+
 ## Features
 
 - Multi-channel convolutional network for extracting local co-expression patterns.
